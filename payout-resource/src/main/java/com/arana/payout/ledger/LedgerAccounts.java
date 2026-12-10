@@ -16,7 +16,14 @@ public final class LedgerAccounts {
     public static final String PAYOUTS_IN_TRANSIT = "PAYOUTS_IN_TRANSIT";
     public static final String FEE_INCOME = "FEE_INCOME";
 
+    private static final String CLIENT_FUNDS_PREFIX = "CLIENT_FUNDS:";
+
     public static String clientFunds(String clientId) {
-        return "CLIENT_FUNDS:" + clientId;
+        return CLIENT_FUNDS_PREFIX + clientId;
+    }
+
+    /** Client balances must never go negative; house accounts may. */
+    public static boolean isClientFunds(String accountId) {
+        return accountId.startsWith(CLIENT_FUNDS_PREFIX);
     }
 }

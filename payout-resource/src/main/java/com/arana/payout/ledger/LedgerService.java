@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 
 /**
@@ -54,7 +55,9 @@ public class LedgerService {
 
         String txnId = UUID.randomUUID().toString();
         Instant now = clock.instant();
-        Map<String, BigDecimal> deltaByAccount = new LinkedHashMap<>();
+        // Sorted by account id: every transaction locks balance rows in the same order,
+        // so two concurrent postings over the same accounts can never deadlock.
+        Map<String, BigDecimal> deltaByAccount = new TreeMap<>();
 
         for (JournalLine line : lines) {
             if (line.amount().signum() <= 0) {
@@ -75,7 +78,8 @@ public class LedgerService {
             deltaByAccount.merge(line.accountId(), isDebit ? amount.negate() : amount, BigDecimal::add);
         }
 
-        // Update the running-balance snapshot once per account, in this same transaction.
+        // Update the running-balance snapshot once per account, in this same transaction,
+        // after the journal inserts so the row locks are held as briefly as possible.
         deltaByAccount.forEach((accountId, delta) -> applyToSnapshot(accountId, delta, now));
         return txnId;
     }
@@ -136,10 +140,22 @@ public class LedgerService {
         return result;
     }
 
+    /**
+     * Apply one account's net delta to its snapshot row (ensureAccount guarantees it exists).
+     * Client funds must never go negative: their debits use the conditional update, which is
+     * the authoritative funds check. Throwing here rolls back the whole transaction, journal
+     * lines included. Other accounts (e.g. BANK_CASH, negative in credit-normal terms) use the
+     * plain atomic increment.
+     */
     private void applyToSnapshot(String accountId, BigDecimal delta, Instant now) {
-        int updated = balances.addToBalance(accountId, delta, now);
-        if (updated == 0) {
-            balances.save(new AccountBalanceEntity(accountId, delta, now));
+        if (delta.signum() < 0 && LedgerAccounts.isClientFunds(accountId)) {
+            if (balances.addToBalanceIfSufficient(accountId, delta, now) == 0) {
+                // The journal already holds this transaction's lines, so the balance before it = journal - delta.
+                BigDecimal available = availableBalance(accountId).subtract(delta);
+                throw new InsufficientFundsException(accountId, available, delta.negate());
+            }
+        } else {
+            balances.addToBalance(accountId, delta, now);
         }
     }
 
@@ -204,9 +220,9 @@ public class LedgerService {
         }
     }
 
+    /** Create the account and its zero snapshot row if missing; safe when two first postings race. */
     private void ensureAccount(String id, AccountType type, String currency, Instant now) {
-        if (!accounts.existsById(id)) {
-            accounts.save(new LedgerAccountEntity(id, type, currency, now));
-        }
+        accounts.insertIfAbsent(id, type.name(), currency, now);
+        balances.insertIfAbsent(id, now);
     }
 }
